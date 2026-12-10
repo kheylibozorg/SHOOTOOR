@@ -2,7 +2,7 @@ import { clampHtfMaxPositions, clampMaxPositions, isHtfTf } from "./fill-gates.t
 import type { IndicatorName, Side, Timeframe } from "./types.ts";
 
 export const HTF_HOT_ZONE_ATR = 1.25;
-export const SWAP_IMPROVEMENT_ATR = 0.5;
+export const SWAP_IMPROVEMENT_ATR = 0.2;
 const TIE_DIST_EPSILON_ATR = 0.05;
 
 export function clampMaxLimitQueue(raw: unknown): number {
@@ -209,14 +209,15 @@ export type ActivePendingOrderView = {
   id: number;
   symbol: string;
   coin: string;
+  side?: Side;
   timeframe: Timeframe;
   indicator?: IndicatorName;
   distanceAtr: number;
 };
 
 /**
- * When the active venue queue is full, swaps a far resting order back into bot watch
- * only when the incoming order is significantly closer to fill (>= 1.25 ATR closer).
+ * When the active venue queue is full (or margin-reserved / same coin+side is queued farther away),
+ * swaps a farther resting order back into bot watch when the incoming order is closer by >= SWAP_IMPROVEMENT_ATR.
  */
 export function pickSwapVictim(opts: {
   incoming: ScoredQueueCandidate;
@@ -225,6 +226,7 @@ export function pickSwapVictim(opts: {
   htfOpenCount: number;
   htfPendingCount: number;
   engineUsage?: EngineUsageMap;
+  sameCoinSideOnly?: boolean;
 }): ActivePendingOrderView | null {
   if (!opts.activePending.length) return null;
 
@@ -233,12 +235,16 @@ export function pickSwapVictim(opts: {
   const htfAtCap = incomingIsHtf && htfMax > 0 && opts.htfOpenCount + opts.htfPendingCount >= htfMax;
 
   const evictable = opts.activePending.filter((p) => {
-    if (htfAtCap && !isHtfTf(p.timeframe)) return false;
-    return p.distanceAtr - opts.incoming.distanceAtr >= 1.25;
+    if (opts.sameCoinSideOnly) {
+      if (p.coin !== opts.incoming.coin) return false;
+      if (p.side && p.side !== opts.incoming.side) return false;
+    } else if (htfAtCap && !isHtfTf(p.timeframe)) {
+      return false;
+    }
+    return p.distanceAtr - opts.incoming.distanceAtr >= SWAP_IMPROVEMENT_ATR;
   });
   if (!evictable.length) return null;
 
   evictable.sort((a, b) => b.distanceAtr - a.distanceAtr);
-  const worst = evictable[0]!;
-  return worst.distanceAtr - opts.incoming.distanceAtr >= SWAP_IMPROVEMENT_ATR ? worst : null;
+  return evictable[0] ?? null;
 }

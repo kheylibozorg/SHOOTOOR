@@ -2,6 +2,20 @@ import { HTF2_OF, HTF_OF, TF_MS, type Timeframe } from "./types.ts";
 
 export const MIN_SCAN_BUDGET_MS = 3_500;
 export const SCAN_MIN_REMAINING_MS = 600;
+export const TAIL_RESERVE_SERVERLESS_MS = 2_000;
+export const TAIL_RESERVE_LOCAL_MS = 2_500;
+
+export function computeScanDeadline(opts: {
+  t0: number;
+  totalBudgetMs: number;
+}): number {
+  const budget = Math.max(1_500, opts.totalBudgetMs);
+  const tailReserve =
+    budget <= 12_000
+      ? Math.min(TAIL_RESERVE_SERVERLESS_MS, Math.floor(budget * 0.25))
+      : TAIL_RESERVE_LOCAL_MS;
+  return opts.t0 + Math.max(1_500, budget - tailReserve);
+}
 
 export function computePreScanDeadline(opts: {
   t0: number;
@@ -9,11 +23,17 @@ export function computePreScanDeadline(opts: {
   hasDueTfs: boolean;
 }): number {
   const budget = Math.max(1_500, opts.totalBudgetMs);
+  const scanDeadline = computeScanDeadline({ t0: opts.t0, totalBudgetMs: budget });
   if (!opts.hasDueTfs) {
-    return opts.t0 + Math.max(1_500, budget - 800);
+    return scanDeadline;
   }
-  const reserve = Math.min(MIN_SCAN_BUDGET_MS, Math.floor(budget * 0.5));
-  return opts.t0 + Math.max(1_500, budget - reserve);
+  const availableForScan = Math.max(1_500, scanDeadline - opts.t0);
+  if (budget <= 12_000) {
+    const preCap = Math.min(2_000, Math.floor(budget * 0.25));
+    return opts.t0 + Math.min(preCap, Math.max(800, availableForScan - MIN_SCAN_BUDGET_MS));
+  }
+  const preCap = Math.min(8_000, Math.max(1_500, availableForScan - MIN_SCAN_BUDGET_MS));
+  return opts.t0 + preCap;
 }
 
 export function canStartChartScan(opts: {

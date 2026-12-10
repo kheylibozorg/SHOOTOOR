@@ -859,8 +859,8 @@ export async function alreadyFilled(opts: {
 }
 
 export function tickLockStaleMs() {
-  // Must outlive a still-running tick (heartbeat miss) but expire before the next minute cron.
-  if (process.env.VERCEL) return 20_000;
+  // Must outlive a still-running tick (3s heartbeat) while letting backup crons recover quickly if serverless is killed.
+  if (process.env.VERCEL) return 12_000;
   return 55_000;
 }
 

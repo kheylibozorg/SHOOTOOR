@@ -3,45 +3,55 @@ import { describe, it } from "node:test";
 import {
   MIN_SCAN_BUDGET_MS,
   SCAN_MIN_REMAINING_MS,
+  TAIL_RESERVE_LOCAL_MS,
+  TAIL_RESERVE_SERVERLESS_MS,
   canLaunchScanWorker,
   canStartChartScan,
   computePreScanDeadline,
+  computeScanDeadline,
   remainingTimeoutMs,
   shouldReuseDbUniverse,
   splitQueueKlineKeys,
 } from "./tick-budget.ts";
 
 describe("tick-budget deadlines and chart scan guards", () => {
-  it("reserves MIN_SCAN_BUDGET_MS for chart scans on local 45s budget", () => {
+  it("caps pre-scan and reserves scan + tail budget on local 45s budget", () => {
     const t0 = 1_000_000;
-    const preDeadline = computePreScanDeadline({
-      t0,
-      totalBudgetMs: 45_000,
-      hasDueTfs: true,
-    });
-    assert.equal(preDeadline, t0 + 45_000 - MIN_SCAN_BUDGET_MS);
-    assert.equal(
-      canStartChartScan({ now: preDeadline, deadline: t0 + 45_000, hasDueTfs: true }),
-      true,
-    );
-  });
-
-  it("reserves chart scan budget even on 8s serverless VERCEL budget", () => {
-    const t0 = 1_000_000;
-    const totalBudgetMs = 8_000;
-    const deadline = t0 + totalBudgetMs;
+    const totalBudgetMs = 45_000;
+    const scanDeadline = computeScanDeadline({ t0, totalBudgetMs });
     const preDeadline = computePreScanDeadline({
       t0,
       totalBudgetMs,
       hasDueTfs: true,
     });
-    assert.equal(preDeadline, t0 + 4_500);
-    assert.equal(canStartChartScan({ now: preDeadline, deadline, hasDueTfs: true }), true);
+    assert.equal(scanDeadline, t0 + totalBudgetMs - TAIL_RESERVE_LOCAL_MS);
+    assert.equal(preDeadline, t0 + 8_000);
+    assert.ok(scanDeadline - preDeadline >= MIN_SCAN_BUDGET_MS);
     assert.equal(
-      canStartChartScan({ now: deadline - SCAN_MIN_REMAINING_MS, deadline, hasDueTfs: true }),
+      canStartChartScan({ now: preDeadline, deadline: scanDeadline, hasDueTfs: true }),
+      true,
+    );
+  });
+
+  it("reserves 4s chart scan and 2s post-scan tail on 8s serverless VERCEL budget", () => {
+    const t0 = 1_000_000;
+    const totalBudgetMs = 8_000;
+    const scanDeadline = computeScanDeadline({ t0, totalBudgetMs });
+    const preDeadline = computePreScanDeadline({
+      t0,
+      totalBudgetMs,
+      hasDueTfs: true,
+    });
+    assert.equal(scanDeadline, t0 + totalBudgetMs - TAIL_RESERVE_SERVERLESS_MS);
+    assert.equal(preDeadline, t0 + 2_000);
+    assert.equal(scanDeadline - preDeadline, 4_000);
+    assert.equal(canStartChartScan({ now: preDeadline, deadline: scanDeadline, hasDueTfs: true }), true);
+    assert.equal(
+      canStartChartScan({ now: scanDeadline - SCAN_MIN_REMAINING_MS, deadline: scanDeadline, hasDueTfs: true }),
       false,
     );
-    assert.equal(canStartChartScan({ now: t0 + 1_000, deadline, hasDueTfs: false }), false);
+    assert.equal(canStartChartScan({ now: t0 + 1_000, deadline: scanDeadline, hasDueTfs: false }), false);
+    assert.equal(computePreScanDeadline({ t0, totalBudgetMs, hasDueTfs: false }), scanDeadline);
   });
 
   it("clamps remainingTimeoutMs strictly inside the active deadline", () => {

@@ -143,7 +143,7 @@ test("rankQueueCandidates breaks exact distance+TF ties fairly across sibling en
   assert.equal(new Set(ranked.map((r) => r.indicator)).size, 5);
 });
 
-test("pickSwapVictim evicts farthest active limit when much closer setup arrives and respects htfAtCap", () => {
+test("pickSwapVictim evicts farthest active limit when closer setup arrives (>= 0.2 ATR) and respects htfAtCap", () => {
   const victim = pickSwapVictim({
     incoming: {
       symbol: "SOLUSDT",
@@ -165,14 +165,33 @@ test("pickSwapVictim evicts farthest active limit when much closer setup arrives
   });
   assert.equal(victim?.id, 1);
 
-  const noVictimWhenClose = pickSwapVictim({
+  const moderateSwap = pickSwapVictim({
     incoming: {
       symbol: "SOLUSDT",
       coin: "SOL",
       timeframe: "5m",
       indicator: "ketex",
       side: "short",
-      distanceAtr: 1.1,
+      distanceAtr: 0.9,
+      rr: 2.0,
+    },
+    activePending: [
+      { id: 1, symbol: "BTCUSDT", coin: "BTC", timeframe: "15m", distanceAtr: 1.35 },
+    ],
+    htfMaxPositions: 4,
+    htfOpenCount: 0,
+    htfPendingCount: 0,
+  });
+  assert.equal(moderateSwap?.id, 1);
+
+  const noChurnWhenAlmostEqual = pickSwapVictim({
+    incoming: {
+      symbol: "SOLUSDT",
+      coin: "SOL",
+      timeframe: "5m",
+      indicator: "ketex",
+      side: "short",
+      distanceAtr: 1.85,
       rr: 2.0,
     },
     activePending: [
@@ -182,5 +201,26 @@ test("pickSwapVictim evicts farthest active limit when much closer setup arrives
     htfOpenCount: 0,
     htfPendingCount: 0,
   });
-  assert.equal(noVictimWhenClose, null);
+  assert.equal(noChurnWhenAlmostEqual, null);
+
+  const sameCoinVictim = pickSwapVictim({
+    incoming: {
+      symbol: "BTCUSDT",
+      coin: "BTC",
+      timeframe: "5m",
+      indicator: "SHETEX",
+      side: "long",
+      distanceAtr: 0.15,
+      rr: 2.0,
+    },
+    activePending: [
+      { id: 10, symbol: "ETHUSDT", coin: "ETH", side: "long", timeframe: "5m", distanceAtr: 3.0 },
+      { id: 11, symbol: "BTCUSDT", coin: "BTC", side: "long", timeframe: "15m", distanceAtr: 1.2 },
+    ],
+    htfMaxPositions: 4,
+    htfOpenCount: 0,
+    htfPendingCount: 0,
+    sameCoinSideOnly: true,
+  });
+  assert.equal(sameCoinVictim?.id, 11);
 });

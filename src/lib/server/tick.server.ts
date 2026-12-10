@@ -56,6 +56,7 @@ import {
   isValidLimitGeometry,
 } from "@/lib/engine/limit-queue";
 import {
+  SWAP_IMPROVEMENT_ATR,
   approachDistanceAtr,
   buildEngineUsageMap,
   clampMaxLimitQueue,
@@ -64,11 +65,13 @@ import {
   resolveSmartLimitTtlBars,
   shouldStageInWatchQueue,
   type ActivePendingOrderView,
+  type EngineUsageMap,
 } from "@/lib/engine/smart-queue";
 import {
   canLaunchScanWorker,
   canStartChartScan,
   computePreScanDeadline,
+  computeScanDeadline,
   remainingTimeoutMs,
   shouldReuseDbUniverse,
   splitQueueKlineKeys,
@@ -168,10 +171,11 @@ import type { TelegramSignal } from "@/lib/telegram";
 const SCAN_BARS = 800;
 const HTF_SCAN_BARS = 500;
 const MIN_BARS = WARMUP + 12;
-const SCAN_CONCURRENCY = 4;
+const SCAN_CONCURRENCY = 8;
+const ASTER_SCAN_CONCURRENCY = 4;
 const MAX_BATCH = 250;
 const UNIVERSE_TTL_MS = 30 * 60_000;
-const LOCK_HEARTBEAT_MS = 5_000;
+const LOCK_HEARTBEAT_MS = 3_000;
 
 function toEpochMs(raw: unknown): number {
   if (raw instanceof Date) {
@@ -1948,11 +1952,32 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
   const userLevCap = levRange.max;
   const minLev = levRange.min;
   const levMemo = new Map<string, number>();
+  const universeLevMap = new Map<string, number>();
+  for (const a of universe) {
+    const m = Number(a.max_leverage);
+    if (Number.isFinite(m) && m > 0) {
+      const capped = capLeverage(m);
+      universeLevMap.set(a.symbol, capped);
+      if (!live) levMemo.set(a.symbol, capped);
+    }
+  }
 
   async function coinMaxLev(sym: string) {
     let n = levMemo.get(sym);
     if (!n) {
-      n = capLeverage(await resolveMaxLeverage(venue, venue === "paper" ? sym : venueSymbol(venue, sym), acc));
+      try {
+        const rem = remainingTimeoutMs({ now: Date.now(), deadline, maxMs: 1_200, minGuardMs: 250 });
+        if (rem >= 300) {
+          n = capLeverage(
+            await withTimeout(resolveMaxLeverage(venue, venue === "paper" ? sym : venueSymbol(venue, sym), acc), rem),
+          );
+        }
+      } catch {
+        /* fallback to universe cached leverage */
+      }
+      if (!n) {
+        n = universeLevMap.get(sym) ?? 25;
+      }
       levMemo.set(sym, n);
     }
     return n;
@@ -2064,18 +2089,20 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
   };
   const totalBudgetMs = tickBudgetMs();
   const deadline = t0 + totalBudgetMs;
+  const scanDeadline = computeScanDeadline({ t0, totalBudgetMs });
   const preScanHasDueTfs = dueTimeframes(nowMs, scanDonePreview, opts.source).length > 0;
   const preScanDeadline = computePreScanDeadline({
     t0,
     totalBudgetMs,
     hasDueTfs: preScanHasDueTfs,
   });
+  const scanConc = venue === "aster" ? ASTER_SCAN_CONCURRENCY : SCAN_CONCURRENCY;
 
   const { pendingKeys, watchKeys } = splitQueueKlineKeys({ pendingOrders, watchOrders });
   const pendingBarsMap = new Map<string, ReturnType<typeof onlyClosedBars>>();
   if (pendingKeys.length && Date.now() < preScanDeadline) {
-    await mapPool(pendingKeys, 6, async (key) => {
-      const tMs = remainingTimeoutMs({ now: Date.now(), deadline: preScanDeadline, maxMs: 2500, minGuardMs: 80 });
+    await mapPool(pendingKeys, scanConc, async (key) => {
+      const tMs = remainingTimeoutMs({ now: Date.now(), deadline: preScanDeadline, maxMs: 1800, minGuardMs: 80 });
       if (tMs < 250) return;
       const [sym, rawTf] = key.split("|") as [string, KlineTf];
       const limit = rawTf === "1d" || rawTf === "1w" ? HTF_SCAN_BARS : SCAN_BARS;
@@ -2088,8 +2115,8 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
     });
   }
   if (watchKeys.length && Date.now() < preScanDeadline) {
-    await mapPool(watchKeys, 6, async (key) => {
-      const tMs = remainingTimeoutMs({ now: Date.now(), deadline: preScanDeadline, maxMs: 2500, minGuardMs: 80 });
+    await mapPool(watchKeys, scanConc, async (key) => {
+      const tMs = remainingTimeoutMs({ now: Date.now(), deadline: preScanDeadline, maxMs: 1800, minGuardMs: 80 });
       if (tMs < 250) return;
       const [sym, rawTf] = key.split("|") as [string, KlineTf];
       const limit = rawTf === "1d" || rawTf === "1w" ? HTF_SCAN_BARS : SCAN_BARS;
@@ -2706,7 +2733,7 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
             ? Number(o.distance_atr)
             : 1;
         pendingDistMap.set(o.id, distAtr);
-        if (hasFreshPx) {
+        if (hasFreshPx && Math.abs(distAtr - (Number(o.distance_atr) || 0)) > 0.02) {
           await updateLimitOrderDistance(o.id, distAtr).catch(() => undefined);
         }
       }
@@ -2716,7 +2743,13 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
   // Reconcile & refresh internal bot watch queue on every tick
   if (watchOrders.length) {
     const stillPendingAfterRecon = await listPendingLimitOrders();
-    const stillPendingCoins = new Set<string>(stillPendingAfterRecon.map((o) => `${fillCoin(o.symbol)}:${o.side}`));
+    const stillPendingMinDist = new Map<string, number>();
+    for (const o of stillPendingAfterRecon) {
+      const k = `${fillCoin(o.symbol)}:${o.side}`;
+      const d = pendingDistMap.get(o.id) ?? (Number.isFinite(Number(o.distance_atr)) ? Number(o.distance_atr) : 999);
+      const prev = stillPendingMinDist.get(k);
+      if (prev === undefined || d < prev) stillPendingMinDist.set(k, d);
+    }
     for (const w of watchOrders) {
       const tf = (w.timeframe as Timeframe) in TF_MS ? (w.timeframe as Timeframe) : "5m";
       const coin = fillCoin(w.symbol);
@@ -2749,6 +2782,24 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
         w.indicator === "APEX_1R" && bars.length > 0
           ? isApex1rFlipped(bars, tf, side, htfBars.length > 20 ? htfBars : undefined, htfMap)
           : false;
+      const livePxForDup =
+        bars5m.length > 0
+          ? bars5m[bars5m.length - 1]!.close
+          : bars.length > 0
+            ? bars[bars.length - 1]!.close
+            : NaN;
+      const watchDistPreview = Number.isFinite(livePxForDup) && livePxForDup > 0
+        ? approachDistanceAtr({
+            entry: Number(w.entry),
+            currentPrice: livePxForDup,
+            atr: Number(w.atr) || Number(w.entry) * 0.01,
+          })
+        : Number.isFinite(Number(w.distance_atr))
+          ? Number(w.distance_atr)
+          : 999;
+      const activeSameCoinDist = stillPendingMinDist.get(`${coin}:${side}`);
+      const hasCloserPending =
+        activeSameCoinDist !== undefined && activeSameCoinDist - watchDistPreview < SWAP_IMPROVEMENT_ATR;
       const evalRes = evaluatePendingLimit({
         order: {
           symbol: w.symbol,
@@ -2777,7 +2828,7 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
         gateMuted,
         capReached: false,
         htfCapReached: false,
-        duplicateHeld: held.has(coin) || stillPendingCoins.has(`${coin}:${side}`),
+        duplicateHeld: held.has(coin) || hasCloserPending,
         flippedNow,
         currentArmed,
       });
@@ -2823,7 +2874,9 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
       const ftcWait = upgradedArmed ? upgradedArmed.ftcWait : Number(w.ftc_wait) || 8;
       const lastClosedBarTime = bars[bars.length - 1]?.time ?? armedBarTime;
       const distAtr = approachDistanceAtr({ entry, currentPrice: freshPx, atr });
-      await updateLimitOrderDistance(w.id, distAtr).catch(() => undefined);
+      if (Math.abs(distAtr - (Number(w.distance_atr) || 0)) > 0.02) {
+        await updateLimitOrderDistance(w.id, distAtr).catch(() => undefined);
+      }
 
       survivingWatch.push({
         symbol: w.symbol,
@@ -3195,6 +3248,69 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
     )
     .catch(() => [] as string[]);
 
+  async function evictFartherPending(optsSwap: {
+    cand: FoundArmed & { coin: string };
+    sameCoinSideOnly?: boolean;
+    activeView: ActivePendingOrderView[];
+    activeRows: LimitOrderRow[];
+    pendingCoins: Set<string>;
+    pendingCount: number;
+    htfPendingCount: number;
+    reservedPendingMargin: number;
+    usage: EngineUsageMap;
+  }): Promise<{
+    evicted: boolean;
+    pendingCount: number;
+    htfPendingCount: number;
+    reservedPendingMargin: number;
+  }> {
+    const victim = pickSwapVictim({
+      incoming: optsSwap.cand,
+      activePending: optsSwap.activeView,
+      htfMaxPositions: settings.htf_max_positions,
+      htfOpenCount: htfOpen,
+      htfPendingCount: optsSwap.htfPendingCount,
+      engineUsage: optsSwap.usage,
+      sameCoinSideOnly: optsSwap.sameCoinSideOnly,
+    });
+    if (!victim) {
+      return {
+        evicted: false,
+        pendingCount: optsSwap.pendingCount,
+        htfPendingCount: optsSwap.htfPendingCount,
+        reservedPendingMargin: optsSwap.reservedPendingMargin,
+      };
+    }
+    const victimRow = optsSwap.activeRows.find((r) => r.id === victim.id);
+    if (!victimRow || !(await demotePendingRowToWatch(victimRow, victim.distanceAtr))) {
+      return {
+        evicted: false,
+        pendingCount: optsSwap.pendingCount,
+        htfPendingCount: optsSwap.htfPendingCount,
+        reservedPendingMargin: optsSwap.reservedPendingMargin,
+      };
+    }
+    const vIdx = optsSwap.activeView.findIndex((x) => x.id === victim.id);
+    if (vIdx >= 0) optsSwap.activeView.splice(vIdx, 1);
+    optsSwap.pendingCoins.delete(`${victim.coin}:${victimRow.side}`);
+    const nextPendingCount = Math.max(0, optsSwap.pendingCount - 1);
+    const nextHtfPendingCount = isHtfTf(victim.timeframe)
+      ? Math.max(0, optsSwap.htfPendingCount - 1)
+      : optsSwap.htfPendingCount;
+    const nextReservedMargin = Math.max(
+      0,
+      optsSwap.reservedPendingMargin - Math.max(0, Number(victimRow.margin_usd) || 0),
+    );
+    const vInd = victimRow.indicator as IndicatorName;
+    optsSwap.usage[vInd] = Math.max(0, (optsSwap.usage[vInd] ?? 0) - 2);
+    return {
+      evicted: true,
+      pendingCount: nextPendingCount,
+      htfPendingCount: nextHtfPendingCount,
+      reservedPendingMargin: nextReservedMargin,
+    };
+  }
+
   const scanDone = {
     "5m": Number(settings.scan_done_5m) || 0,
     "15m": Number(settings.scan_done_15m) || 0,
@@ -3214,6 +3330,15 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
         pendingIndicators: activeBetweenScans.map((o) => o.indicator),
         recentSignalIndicators: recentFillIndicators,
       });
+      const activeViewBetween: ActivePendingOrderView[] = activeBetweenScans.map((o) => ({
+        id: o.id,
+        symbol: o.symbol,
+        coin: fillCoin(o.symbol),
+        side: o.side === "short" ? "short" : "long",
+        timeframe: ((o.timeframe as Timeframe) in TF_MS ? (o.timeframe as Timeframe) : "5m"),
+        indicator: o.indicator as IndicatorName,
+        distanceAtr: pendingDistMap.get(o.id) ?? (Number.isFinite(Number(o.distance_atr)) ? Number(o.distance_atr) : 1),
+      }));
       const rankedWatch = rankQueueCandidates(
         survivingWatch.map((c) => ({
           ...c,
@@ -3229,12 +3354,34 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
       const capBaseB = parseCapitalBase(settings.capital_base);
       const tiersB = parseLevSizeTiers(settings.lev_size_tiers);
       for (const cand of rankedWatch) {
+        if (Date.now() >= deadline - 1_200) break;
         if (openCount >= maxPos) break;
         if (shouldStageInWatchQueue({ timeframe: cand.timeframe, distanceAtr: cand.distanceAtr })) {
           continue;
         }
+        if (held.has(cand.coin)) continue;
+        if (live && (!liveBalReady || !liveBookReady || liveBlock)) continue;
+
+        if (pendingCoinsBetween.has(`${cand.coin}:${cand.side}`)) {
+          const sameSwap = await evictFartherPending({
+            cand,
+            sameCoinSideOnly: true,
+            activeView: activeViewBetween,
+            activeRows: activeBetweenScans,
+            pendingCoins: pendingCoinsBetween,
+            pendingCount: pendingCnt,
+            htfPendingCount: htfPendingCnt,
+            reservedPendingMargin: reservedMarginBetween,
+            usage: betweenUsage,
+          });
+          if (!sameSwap.evicted) continue;
+          pendingCnt = sameSwap.pendingCount;
+          htfPendingCnt = sameSwap.htfPendingCount;
+          reservedMarginBetween = sameSwap.reservedPendingMargin;
+        }
+
         const coinMax = await coinMaxLev(cand.symbol);
-        const gateCheck = canQueueLimitOrder({
+        let gateCheck = canQueueLimitOrder({
           safeLimitMode,
           maxPositions: settings.max_positions,
           htfMaxPositions: settings.htf_max_positions,
@@ -3253,25 +3400,101 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
           sl: cand.sl,
           tp: cand.tp,
         });
+        if (!gateCheck.ok) {
+          const swappable =
+            gateCheck.reason === "safe limit cap reached" ||
+            gateCheck.reason === "queue cap reached" ||
+            gateCheck.reason === "safe htf cap reached";
+          if (swappable) {
+            const capSwap = await evictFartherPending({
+              cand,
+              activeView: activeViewBetween,
+              activeRows: activeBetweenScans,
+              pendingCoins: pendingCoinsBetween,
+              pendingCount: pendingCnt,
+              htfPendingCount: htfPendingCnt,
+              reservedPendingMargin: reservedMarginBetween,
+              usage: betweenUsage,
+            });
+            if (capSwap.evicted) {
+              pendingCnt = capSwap.pendingCount;
+              htfPendingCnt = capSwap.htfPendingCount;
+              reservedMarginBetween = capSwap.reservedPendingMargin;
+              gateCheck = canQueueLimitOrder({
+                safeLimitMode,
+                maxPositions: settings.max_positions,
+                htfMaxPositions: settings.htf_max_positions,
+                maxLimitQueue,
+                timeframe: cand.timeframe,
+                coin: cand.coin,
+                heldCoins: held,
+                pendingCoins: pendingCoinsBetween,
+                openCount,
+                pendingCount: pendingCnt,
+                htfOpenCount: htfOpen,
+                htfPendingCount: htfPendingCnt,
+                sideOn: isSideOn(sideGates, cand.indicator, cand.side, cand.timeframe, tfSideGates),
+                side: cand.side,
+                entry: cand.entry,
+                sl: cand.sl,
+                tp: cand.tp,
+              });
+            }
+          }
+        }
         if (!gateCheck.ok) continue;
-        if (live && (!liveBalReady || !liveBookReady || liveBlock)) continue;
-        const sizingAvail = safeLimitMode ? Math.max(0, available - reservedMarginBetween) : available;
-        if (sizingAvail <= 0) continue;
+
         const lev = Math.min(stackedUserLevCap(levCapB, openLevs, stackCntB, stackCapB, minLev), coinMax);
         const capPct = capitalPctForLeverage(coinMax, capPctDefB, tiersB);
-        const sized = sizePosition({
-          equity,
-          capitalPct: capPct,
-          entry: cand.entry,
-          sl: cand.sl,
-          leverage: lev,
-          usedMargin,
-          available: sizingAvail,
-          capitalBase: capBaseB,
-          minNotionalUsd: live ? 0 : PAPER_MIN_NOTIONAL_USD,
-          feeBps: PAPER_MAKER_BPS,
-        });
+        let sizingAvail = safeLimitMode ? Math.max(0, available - reservedMarginBetween) : available;
+        let sized =
+          sizingAvail > 0
+            ? sizePosition({
+                equity,
+                capitalPct: capPct,
+                entry: cand.entry,
+                sl: cand.sl,
+                leverage: lev,
+                usedMargin,
+                available: sizingAvail,
+                capitalBase: capBaseB,
+                minNotionalUsd: live ? 0 : PAPER_MIN_NOTIONAL_USD,
+                feeBps: PAPER_MAKER_BPS,
+              })
+            : null;
+        for (let swaps = 0; swaps < 2 && !sized && safeLimitMode && reservedMarginBetween > 0; swaps++) {
+          const marginSwap = await evictFartherPending({
+            cand,
+            activeView: activeViewBetween,
+            activeRows: activeBetweenScans,
+            pendingCoins: pendingCoinsBetween,
+            pendingCount: pendingCnt,
+            htfPendingCount: htfPendingCnt,
+            reservedPendingMargin: reservedMarginBetween,
+            usage: betweenUsage,
+          });
+          if (!marginSwap.evicted) break;
+          pendingCnt = marginSwap.pendingCount;
+          htfPendingCnt = marginSwap.htfPendingCount;
+          reservedMarginBetween = marginSwap.reservedPendingMargin;
+          sizingAvail = Math.max(0, available - reservedMarginBetween);
+          if (sizingAvail > 0) {
+            sized = sizePosition({
+              equity,
+              capitalPct: capPct,
+              entry: cand.entry,
+              sl: cand.sl,
+              leverage: lev,
+              usedMargin,
+              available: sizingAvail,
+              capitalBase: capBaseB,
+              minNotionalUsd: live ? 0 : PAPER_MIN_NOTIONAL_USD,
+              feeBps: PAPER_MAKER_BPS,
+            });
+          }
+        }
         if (!sized) continue;
+
         const ttlBars = resolveSmartLimitTtlBars(cand.timeframe, settings.limit_ttl_bars, cand.ftcWait);
         if (live && adapter) {
           const resState = await handleLiveLimitPlacement({
@@ -3280,11 +3503,21 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
             lev,
             sized,
             ttlBars,
-            onQueued: () => {
+            onQueued: (placedId) => {
               pendingCoinsBetween.add(`${cand.coin}:${cand.side}`);
               pendingCnt += 1;
               if (isHtfTf(cand.timeframe)) htfPendingCnt += 1;
               reservedMarginBetween += sized.margin;
+              betweenUsage[cand.indicator] = (betweenUsage[cand.indicator] ?? 0) + 2;
+              activeViewBetween.push({
+                id: placedId,
+                symbol: cand.symbol,
+                coin: cand.coin,
+                side: cand.side,
+                timeframe: cand.timeframe,
+                indicator: cand.indicator,
+                distanceAtr: cand.distanceAtr,
+              });
               pendingTelegram.push({
                 symbol: cand.symbol,
                 timeframe: cand.timeframe,
@@ -3301,6 +3534,7 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
               });
             },
             onFilled: async () => {
+              betweenUsage[cand.indicator] = (betweenUsage[cand.indicator] ?? 0) + 3;
               if (openCount >= maxPos) {
                 const leftover = await listPendingLimitOrders().catch(() => [] as LimitOrderRow[]);
                 for (const rem of leftover) await cancelPendingRow(rem, "max positions reached").catch(() => undefined);
@@ -3310,7 +3544,7 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
           if (resState === "filled" && openCount >= maxPos) break;
         } else if (cand.existingWatchId) {
           let paperLast = NaN;
-          const lastTimeout = remainingTimeoutMs({ now: Date.now(), deadline, maxMs: 2500, minGuardMs: 250 });
+          const lastTimeout = remainingTimeoutMs({ now: Date.now(), deadline, maxMs: 800, minGuardMs: 1_100 });
           if (lastTimeout >= 300) {
             try {
               paperLast = await withTimeout(fetchVenueLastPrice(venue, cand.symbol), lastTimeout);
@@ -3350,6 +3584,16 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
             pendingCnt += 1;
             if (isHtfTf(cand.timeframe)) htfPendingCnt += 1;
             reservedMarginBetween += sized.margin;
+            betweenUsage[cand.indicator] = (betweenUsage[cand.indicator] ?? 0) + 2;
+            activeViewBetween.push({
+              id: cand.existingWatchId,
+              symbol: cand.symbol,
+              coin: cand.coin,
+              side: cand.side,
+              timeframe: cand.timeframe,
+              indicator: cand.indicator,
+              distanceAtr: cand.distanceAtr,
+            });
           }
         }
       }
@@ -3371,7 +3615,7 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
       }
     }
     if (pendingTelegram.length) {
-      await notifySignalsTelegram(settings, venue, pendingTelegram).catch(() => undefined);
+      await withTimeout(notifySignalsTelegram(settings, venue, pendingTelegram), 1500).catch(() => undefined);
     }
     if (opened > 0 || closed > 0) {
       await snapshotEquity(equity, (await listOpenPositions()).length, settings.mode).catch(() => undefined);
@@ -3431,9 +3675,9 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
   let tried = 0;
   const finished = new Set<string>();
 
-  if (canStartChartScan({ now: Date.now(), deadline, hasDueTfs: tfs.length > 0 })) {
-  await mapPool(slice, SCAN_CONCURRENCY, async (asset) => {
-    if (!canLaunchScanWorker({ tried, now: Date.now(), deadline })) return;
+  if (canStartChartScan({ now: Date.now(), deadline: scanDeadline, hasDueTfs: tfs.length > 0 })) {
+  await mapPool(slice, scanConc, async (asset) => {
+    if (!canLaunchScanWorker({ tried, now: Date.now(), deadline: scanDeadline })) return;
     if (venue === "aster" && (asterCooldownRemainingMs() > 0 || (tried >= 1 && isAsterWeightNearLimit()))) return;
     tried += 1;
     try {
@@ -3452,8 +3696,8 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
       const limit = tf === "1d" || tf === "1w" ? HTF_SCAN_BARS : SCAN_BARS;
       for (let attempt = 0; attempt < 2; attempt++) {
         const nowReq = Date.now();
-        if (attempt > 0 && nowReq > deadline - 900) break;
-        const tTimeout = remainingTimeoutMs({ now: nowReq, deadline, maxMs: 3000, minGuardMs: 200 });
+        if (attempt > 0 && nowReq > scanDeadline - 900) break;
+        const tTimeout = remainingTimeoutMs({ now: nowReq, deadline: scanDeadline, maxMs: 2500, minGuardMs: 200 });
         if (tTimeout < 350) break;
         try {
           const bars = await withTimeout(fetchKlinesCached(asset.symbol, tf, limit, venue), tTimeout);
@@ -3464,7 +3708,7 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
         } catch (err) {
           const msg = err instanceof Error ? err.message : "";
           if (msg.includes("418")) break;
-          if (msg.includes("429") && deadline - Date.now() < 2000) break;
+          if (msg.includes("429") && scanDeadline - Date.now() < 2000) break;
           /* retry once if within budget — empty is not cached */
         }
       }
@@ -3527,6 +3771,12 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
   });
   }
   const scanIncomplete = Boolean(slice.length) && finished.size < slice.length;
+  let pendingScanProgress: {
+    cursor: number;
+    epochMs: number;
+    cursors: Record<string, TfCursor>;
+    done?: { "5m"?: number; "15m"?: number; "1h"?: number; "4h"?: number };
+  } | null = null;
   if (tradeable.length && slice.length) {
     const nextCursors: Record<string, TfCursor> = { ...cursors };
     const done: { "5m"?: number; "15m"?: number; "1h"?: number; "4h"?: number } = {};
@@ -3544,16 +3794,12 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
       if (work.tf === "5m") next = stepped.cursor.c;
       if (stepped.wrapped) done[work.tf] = work.closedOpen;
     }
-    try {
-      await markScanProgress({
-        cursor: next,
-        epochMs: closed5m,
-        cursors: nextCursors,
-        done: Object.keys(done).length ? done : undefined,
-      });
-    } catch {
-      await setScanCursor(next);
-    }
+    pendingScanProgress = {
+      cursor: next,
+      epochMs: closed5m,
+      cursors: nextCursors,
+      done: Object.keys(done).length ? done : undefined,
+    };
   }
 
   const allLimitSetups = [...foundArmed, ...survivingWatch];
@@ -3598,6 +3844,7 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
       id: o.id,
       symbol: o.symbol,
       coin: fillCoin(o.symbol),
+      side: o.side === "short" ? "short" : "long",
       timeframe: ((o.timeframe as Timeframe) in TF_MS ? (o.timeframe as Timeframe) : "5m"),
       indicator: o.indicator as IndicatorName,
       distanceAtr: pendingDistMap.get(o.id) ?? (Number.isFinite(Number(o.distance_atr)) ? Number(o.distance_atr) : 1),
@@ -3653,10 +3900,11 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
     }
 
     for (const armed of rankedCandidates) {
+      if (Date.now() >= deadline - 1_100) break;
       const coin = armed.coin;
       if (!isSideOn(sideGates, armed.indicator, armed.side, armed.timeframe, tfSideGates)) continue;
       if (!isValidLimitGeometry(armed.side, armed.entry, armed.sl, armed.tp)) continue;
-      if (held.has(coin) || pendingCoins.has(`${coin}:${armed.side}`)) continue;
+      if (held.has(coin)) continue;
       if (filledBars.has(barFillKey(armed.symbol, armed.timeframe, armed.armedBarTime))) continue;
       if (
         await alreadyFilled({
@@ -3699,6 +3947,24 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
         continue;
       }
 
+      if (pendingCoins.has(`${coin}:${armed.side}`)) {
+        const sameSwap = await evictFartherPending({
+          cand: armed,
+          sameCoinSideOnly: true,
+          activeView,
+          activeRows: activeAfterRecon,
+          pendingCoins,
+          pendingCount,
+          htfPendingCount,
+          reservedPendingMargin,
+          usage: queueUsage,
+        });
+        if (!sameSwap.evicted) continue;
+        pendingCount = sameSwap.pendingCount;
+        htfPendingCount = sameSwap.htfPendingCount;
+        reservedPendingMargin = sameSwap.reservedPendingMargin;
+      }
+
       if (live && adapter && liveBalReady) {
         try {
           const w = await withTimeout(readVenueWallet(adapter, acc), 5000);
@@ -3737,51 +4003,45 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
           gateCheck.reason === "queue cap reached" ||
           gateCheck.reason === "safe htf cap reached";
         if (swappable) {
-          const victim = pickSwapVictim({
-            incoming: armed,
-            activePending: activeView,
-            htfMaxPositions: settings.htf_max_positions,
-            htfOpenCount: htfOpen,
+          const capSwap = await evictFartherPending({
+            cand: armed,
+            activeView,
+            activeRows: activeAfterRecon,
+            pendingCoins,
+            pendingCount,
             htfPendingCount,
-            engineUsage: queueUsage,
+            reservedPendingMargin,
+            usage: queueUsage,
           });
-          if (victim) {
-            const victimRow = activeAfterRecon.find((r) => r.id === victim.id);
-            if (victimRow && (await demotePendingRowToWatch(victimRow, victim.distanceAtr))) {
-              const vIdx = activeView.findIndex((x) => x.id === victim.id);
-              if (vIdx >= 0) activeView.splice(vIdx, 1);
-              pendingCoins.delete(`${victim.coin}:${victimRow.side}`);
-              pendingCount = Math.max(0, pendingCount - 1);
-              if (isHtfTf(victim.timeframe)) htfPendingCount = Math.max(0, htfPendingCount - 1);
-              reservedPendingMargin = Math.max(0, reservedPendingMargin - Math.max(0, Number(victimRow.margin_usd) || 0));
-              const vInd = victimRow.indicator as IndicatorName;
-              queueUsage[vInd] = Math.max(0, (queueUsage[vInd] ?? 0) - 2);
-              gateCheck = canQueueLimitOrder({
-                safeLimitMode,
-                maxPositions: settings.max_positions,
-                htfMaxPositions: settings.htf_max_positions,
-                maxLimitQueue,
-                timeframe: armed.timeframe,
-                coin,
-                heldCoins: held,
-                pendingCoins,
-                openCount,
-                pendingCount,
-                htfOpenCount: htfOpen,
-                htfPendingCount,
-                sideOn: true,
-                side: armed.side,
-                entry: armed.entry,
-                sl: armed.sl,
-                tp: armed.tp,
-              });
-            }
+          if (capSwap.evicted) {
+            pendingCount = capSwap.pendingCount;
+            htfPendingCount = capSwap.htfPendingCount;
+            reservedPendingMargin = capSwap.reservedPendingMargin;
+            gateCheck = canQueueLimitOrder({
+              safeLimitMode,
+              maxPositions: settings.max_positions,
+              htfMaxPositions: settings.htf_max_positions,
+              maxLimitQueue,
+              timeframe: armed.timeframe,
+              coin,
+              heldCoins: held,
+              pendingCoins,
+              openCount,
+              pendingCount,
+              htfOpenCount: htfOpen,
+              htfPendingCount,
+              sideOn: true,
+              side: armed.side,
+              entry: armed.entry,
+              sl: armed.sl,
+              tp: armed.tp,
+            });
           }
         }
       }
 
-      const sizingAvail = safeLimitMode ? Math.max(0, available - reservedPendingMargin) : available;
-      const sized =
+      let sizingAvail = safeLimitMode ? Math.max(0, available - reservedPendingMargin) : available;
+      let sized =
         gateCheck.ok && sizingAvail > 0
           ? sizePosition({
               equity,
@@ -3796,6 +4056,38 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
               feeBps: PAPER_MAKER_BPS,
             })
           : null;
+
+      for (let swaps = 0; swaps < 2 && gateCheck.ok && !sized && safeLimitMode && reservedPendingMargin > 0; swaps++) {
+        const marginSwap = await evictFartherPending({
+          cand: armed,
+          activeView,
+          activeRows: activeAfterRecon,
+          pendingCoins,
+          pendingCount,
+          htfPendingCount,
+          reservedPendingMargin,
+          usage: queueUsage,
+        });
+        if (!marginSwap.evicted) break;
+        pendingCount = marginSwap.pendingCount;
+        htfPendingCount = marginSwap.htfPendingCount;
+        reservedPendingMargin = marginSwap.reservedPendingMargin;
+        sizingAvail = Math.max(0, available - reservedPendingMargin);
+        if (sizingAvail > 0) {
+          sized = sizePosition({
+            equity,
+            capitalPct,
+            entry: armed.entry,
+            sl: armed.sl,
+            leverage: lev,
+            usedMargin,
+            available: sizingAvail,
+            capitalBase,
+            minNotionalUsd: live ? 0 : PAPER_MIN_NOTIONAL_USD,
+            feeBps: PAPER_MAKER_BPS,
+          });
+        }
+      }
 
       if (!gateCheck.ok || !sized) {
         const previewSized = sizePosition({
@@ -3834,6 +4126,7 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
               id: placedId,
               symbol: armed.symbol,
               coin,
+              side: armed.side,
               timeframe: armed.timeframe,
               indicator: armed.indicator,
               distanceAtr: armed.distanceAtr,
@@ -3866,7 +4159,7 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
       }
 
       let paperLast = NaN;
-      const lastTimeout = remainingTimeoutMs({ now: Date.now(), deadline, maxMs: 2500, minGuardMs: 250 });
+      const lastTimeout = remainingTimeoutMs({ now: Date.now(), deadline, maxMs: 800, minGuardMs: 1_100 });
       if (lastTimeout >= 300) {
         try {
           paperLast = await withTimeout(fetchVenueLastPrice(venue, armed.symbol), lastTimeout);
@@ -3952,6 +4245,7 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
           id: paperPlacedId,
           symbol: armed.symbol,
           coin,
+          side: armed.side,
           timeframe: armed.timeframe,
           indicator: armed.indicator,
           distanceAtr: armed.distanceAtr,
@@ -3975,6 +4269,7 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
 
     // Keep all remaining armed setups across every engine in Bot Watch (uncapped) unless held or pending on venue.
     for (const rawArmed of filteredSetups) {
+      if (Date.now() >= deadline - 900) break;
       const coin = fillCoin(rawArmed.symbol);
       const watchKey = `${rawArmed.symbol}|${rawArmed.timeframe}|${rawArmed.indicator}|${rawArmed.side}`;
       if (stagedWatchKeys.has(watchKey)) continue;
@@ -4045,19 +4340,30 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
 
   if (pendingTelegram.length) {
     try {
-      await notifySignalsTelegram(settings, venue, pendingTelegram);
+      await withTimeout(notifySignalsTelegram(settings, venue, pendingTelegram), 1500);
     } catch {
       /* a telegram outage must not change the tick */
+    }
+  }
+
+  if (pendingScanProgress) {
+    try {
+      await markScanProgress(pendingScanProgress);
+    } catch {
+      await setScanCursor(pendingScanProgress.cursor).catch(() => undefined);
     }
   }
 
   const freshSettings = await getSettings();
   if (live && adapter && liveBalReady && (opened > 0 || closed > 0)) {
     try {
-      const w = await withTimeout(readVenueWallet(adapter, acc), 4000);
-      if (w) {
-        await setEquity(w.equity);
-        freshSettings.equity_usd = w.equity;
+      const wTimeout = remainingTimeoutMs({ now: Date.now(), deadline, maxMs: 1_500, minGuardMs: 250 });
+      if (wTimeout >= 300) {
+        const w = await withTimeout(readVenueWallet(adapter, acc), wTimeout);
+        if (w) {
+          await setEquity(w.equity);
+          freshSettings.equity_usd = w.equity;
+        }
       }
     } catch {
       /* snapshot whatever is stored */
