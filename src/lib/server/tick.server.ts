@@ -56,8 +56,8 @@ import {
   isValidLimitGeometry,
 } from "@/lib/engine/limit-queue";
 import {
-  MAX_WATCH_QUEUE_SIZE,
   approachDistanceAtr,
+  buildEngineUsageMap,
   clampMaxLimitQueue,
   pickSwapVictim,
   rankQueueCandidates,
@@ -152,7 +152,6 @@ import {
   setUniverseVenue,
   snapshotEquity,
   touchTick,
-  trimWatchQueueExcess,
   updateLimitOrderDistance,
   updatePendingLimitOrderSetup,
   updatePositionEntryAndStops,
@@ -3188,6 +3187,14 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
     return "skipped";
   }
 
+  const recentFillIndicators = await listSignals(60)
+    .then((rows) =>
+      rows
+        .filter((r) => nowMs - toEpochMs(r.ts) <= 48 * 3600_000)
+        .map((r) => r.indicator),
+    )
+    .catch(() => [] as string[]);
+
   const scanDone = {
     "5m": Number(settings.scan_done_5m) || 0,
     "15m": Number(settings.scan_done_15m) || 0,
@@ -3202,11 +3209,17 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
       let pendingCnt = activeBetweenScans.length;
       let htfPendingCnt = countHtfOpen(activeBetweenScans.map((o) => o.timeframe));
       let reservedMarginBetween = activeBetweenScans.reduce((accM, o) => accM + Math.max(0, Number(o.margin_usd) || 0), 0);
+      const betweenUsage = buildEngineUsageMap({
+        openIndicators: stillOpen.map((p) => p.indicator),
+        pendingIndicators: activeBetweenScans.map((o) => o.indicator),
+        recentSignalIndicators: recentFillIndicators,
+      });
       const rankedWatch = rankQueueCandidates(
         survivingWatch.map((c) => ({
           ...c,
           coin: fillCoin(c.symbol),
         })),
+        { engineUsage: betweenUsage },
       );
       const levCapB = userLevCap;
       const rawStackB = Number(settings.stack_lev_count);
@@ -3564,11 +3577,17 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
       return true;
     });
 
+    const queueUsage = buildEngineUsageMap({
+      openIndicators: stillOpen.map((p) => p.indicator),
+      pendingIndicators: activeAfterRecon.map((o) => o.indicator),
+      recentSignalIndicators: recentFillIndicators,
+    });
     const rankedCandidates = rankQueueCandidates(
       filteredSetups.map((c) => ({
         ...c,
         coin: fillCoin(c.symbol),
       })),
+      { engineUsage: queueUsage },
     );
 
     const pendingCoins = new Set<string>(activeAfterRecon.map((o) => `${fillCoin(o.symbol)}:${o.side}`));
@@ -3580,14 +3599,19 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
       symbol: o.symbol,
       coin: fillCoin(o.symbol),
       timeframe: ((o.timeframe as Timeframe) in TF_MS ? (o.timeframe as Timeframe) : "5m"),
+      indicator: o.indicator as IndicatorName,
       distanceAtr: pendingDistMap.get(o.id) ?? (Number.isFinite(Number(o.distance_atr)) ? Number(o.distance_atr) : 1),
     }));
+
+    const stagedWatchKeys = new Set<string>();
+    const existingWatchById = new Map(watchOrders.map((w) => [w.id, w]));
 
     async function stageInBotWatch(
       armed: (typeof rankedCandidates)[number],
       lev: number,
       sizedPreview: { qty: number; notional: number; risk: number; margin: number } | null,
     ) {
+      stagedWatchKeys.add(`${armed.symbol}|${armed.timeframe}|${armed.indicator}|${armed.side}`);
       const watchTtl = resolveSmartLimitTtlBars(armed.timeframe, settings.limit_ttl_bars, armed.ftcWait);
       const previewEquity = equity > 0 ? equity : Number(settings.equity_usd) || 10000;
       const previewMargin = sizedPreview?.margin ?? previewEquity * (capitalPctDefault / 100);
@@ -3719,6 +3743,7 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
             htfMaxPositions: settings.htf_max_positions,
             htfOpenCount: htfOpen,
             htfPendingCount,
+            engineUsage: queueUsage,
           });
           if (victim) {
             const victimRow = activeAfterRecon.find((r) => r.id === victim.id);
@@ -3729,6 +3754,8 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
               pendingCount = Math.max(0, pendingCount - 1);
               if (isHtfTf(victim.timeframe)) htfPendingCount = Math.max(0, htfPendingCount - 1);
               reservedPendingMargin = Math.max(0, reservedPendingMargin - Math.max(0, Number(victimRow.margin_usd) || 0));
+              const vInd = victimRow.indicator as IndicatorName;
+              queueUsage[vInd] = Math.max(0, (queueUsage[vInd] ?? 0) - 2);
               gateCheck = canQueueLimitOrder({
                 safeLimitMode,
                 maxPositions: settings.max_positions,
@@ -3802,11 +3829,13 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
             pendingCount += 1;
             if (isHtfTf(armed.timeframe)) htfPendingCount += 1;
             reservedPendingMargin += sized.margin;
+            queueUsage[armed.indicator] = (queueUsage[armed.indicator] ?? 0) + 2;
             activeView.push({
               id: placedId,
               symbol: armed.symbol,
               coin,
               timeframe: armed.timeframe,
+              indicator: armed.indicator,
               distanceAtr: armed.distanceAtr,
             });
             pendingTelegram.push({
@@ -3825,6 +3854,7 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
             });
           },
           onFilled: async () => {
+            queueUsage[armed.indicator] = (queueUsage[armed.indicator] ?? 0) + 3;
             if (openCount >= maxPos) {
               const leftover = await listPendingLimitOrders().catch(() => [] as LimitOrderRow[]);
               for (const rem of leftover) await cancelPendingRow(rem, "max positions reached").catch(() => undefined);
@@ -3917,11 +3947,13 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
         pendingCount += 1;
         if (isHtfTf(armed.timeframe)) htfPendingCount += 1;
         reservedPendingMargin += sized.margin;
+        queueUsage[armed.indicator] = (queueUsage[armed.indicator] ?? 0) + 2;
         activeView.push({
           id: paperPlacedId,
           symbol: armed.symbol,
           coin,
           timeframe: armed.timeframe,
+          indicator: armed.indicator,
           distanceAtr: armed.distanceAtr,
         });
         pendingTelegram.push({
@@ -3940,7 +3972,56 @@ async function runTickBody(opts: { forceUniverse?: boolean; batch?: number; sour
         });
       }
     }
-    await trimWatchQueueExcess(MAX_WATCH_QUEUE_SIZE).catch(() => undefined);
+
+    // Keep all remaining armed setups across every engine in Bot Watch (uncapped) unless held or pending on venue.
+    for (const rawArmed of filteredSetups) {
+      const coin = fillCoin(rawArmed.symbol);
+      const watchKey = `${rawArmed.symbol}|${rawArmed.timeframe}|${rawArmed.indicator}|${rawArmed.side}`;
+      if (stagedWatchKeys.has(watchKey)) continue;
+      if (held.has(coin) || pendingCoins.has(`${coin}:${rawArmed.side}`)) continue;
+      if (!isSideOn(sideGates, rawArmed.indicator, rawArmed.side, rawArmed.timeframe, tfSideGates)) continue;
+      if (!isValidLimitGeometry(rawArmed.side, rawArmed.entry, rawArmed.sl, rawArmed.tp)) continue;
+      if (filledBars.has(barFillKey(rawArmed.symbol, rawArmed.timeframe, rawArmed.armedBarTime))) continue;
+      if (rawArmed.existingWatchId) {
+        const existingWatch = existingWatchById.get(rawArmed.existingWatchId);
+        if (
+          existingWatch &&
+          Number(existingWatch.armed_bar_time) === rawArmed.armedBarTime &&
+          Math.abs(Number(existingWatch.entry) - rawArmed.entry) <= 1e-12
+        ) {
+          stagedWatchKeys.add(watchKey);
+          continue;
+        }
+      }
+      if (
+        await alreadyFilled({
+          symbol: rawArmed.symbol,
+          timeframe: rawArmed.timeframe,
+          indicator: rawArmed.indicator,
+          side: rawArmed.side,
+          entry: rawArmed.entry,
+          barTime: rawArmed.armedBarTime,
+        })
+      ) {
+        continue;
+      }
+      const coinMax = await coinMaxLev(rawArmed.symbol);
+      const lev = Math.min(stackedUserLevCap(userLevCap, openLevs, stackCount, stackCap, minLev), coinMax);
+      const capitalPct = capitalPctForLeverage(coinMax, capitalPctDefault, levSizeTiers);
+      const previewSized = sizePosition({
+        equity: equity > 0 ? equity : Number(settings.equity_usd) || 10000,
+        capitalPct,
+        entry: rawArmed.entry,
+        sl: rawArmed.sl,
+        leverage: lev,
+        usedMargin: 0,
+        available: equity > 0 ? equity : Number(settings.equity_usd) || 10000,
+        capitalBase,
+        minNotionalUsd: live ? 0 : PAPER_MIN_NOTIONAL_USD,
+        feeBps: PAPER_MAKER_BPS,
+      });
+      await stageInBotWatch({ ...rawArmed, coin }, lev, previewSized);
+    }
   }
   void remainingSlots;
   void used;

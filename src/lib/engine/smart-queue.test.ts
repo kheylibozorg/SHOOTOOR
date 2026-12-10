@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   approachDistanceAtr,
+  buildEngineUsageMap,
   clampMaxLimitQueue,
   pickSwapVictim,
   rankQueueCandidates,
@@ -96,6 +97,50 @@ test("rankQueueCandidates orders closer / faster setups first and deduplicates c
   assert.equal(ranked[0]?.coin, "SOL");
   assert.equal(ranked[1]?.coin, "BTC");
   assert.equal(ranked[2]?.coin, "ETH");
+});
+
+test("rankQueueCandidates always ranks strictly closest-first without forced equal-count quotas", () => {
+  const usage = buildEngineUsageMap({
+    openIndicators: ["halcyon-orion", "halcyon-orion", "halcyon-orion"],
+    pendingIndicators: ["halcyon-orion"],
+    recentSignalIndicators: ["halcyon-orion", "halcyon-orion"],
+  });
+
+  // Even when halcyon-orion already has high usage, its closer setups (0.2, 0.3) STILL stay ahead of 1.5..2.5 ATR setups
+  const ranked = rankQueueCandidates(
+    [
+      { symbol: "BTCUSDT", coin: "BTC", timeframe: "5m", indicator: "halcyon-orion", side: "short", distanceAtr: 0.2, rr: 2.2 },
+      { symbol: "ETHUSDT", coin: "ETH", timeframe: "5m", indicator: "halcyon-orion", side: "short", distanceAtr: 0.3, rr: 2.2 },
+      { symbol: "SOLUSDT", coin: "SOL", timeframe: "15m", indicator: "APEX_1R5", side: "long", distanceAtr: 1.5, rr: 1.5 },
+      { symbol: "ADAUSDT", coin: "ADA", timeframe: "1h", indicator: "SHETEX", side: "long", distanceAtr: 2.1, rr: 1.9 },
+    ],
+    { engineUsage: usage },
+  );
+
+  assert.deepEqual(
+    ranked.map((r) => r.coin),
+    ["BTC", "ETH", "SOL", "ADA"],
+  );
+});
+
+test("rankQueueCandidates breaks exact distance+TF ties fairly across sibling engines", () => {
+  // Five coins where Cover-Pivot siblings share identical entry distance & timeframe
+  const candidates = (["BTC", "ETH", "SOL", "ADA", "LINK"] as const).flatMap((coin, idx) => [
+    { symbol: `${coin}USDT`, coin, timeframe: "15m" as const, indicator: "ketex" as const, side: "short" as const, distanceAtr: 1.2 + idx * 0.1, rr: 2.3 },
+    { symbol: `${coin}USDT`, coin, timeframe: "15m" as const, indicator: "APEX_2R" as const, side: "short" as const, distanceAtr: 1.2 + idx * 0.1, rr: 2.0 },
+    { symbol: `${coin}USDT`, coin, timeframe: "15m" as const, indicator: "SHETEX" as const, side: "short" as const, distanceAtr: 1.2 + idx * 0.1, rr: 1.9 },
+    { symbol: `${coin}USDT`, coin, timeframe: "15m" as const, indicator: "T 1.2" as const, side: "short" as const, distanceAtr: 1.2 + idx * 0.1, rr: 1.3 },
+    { symbol: `${coin}USDT`, coin, timeframe: "15m" as const, indicator: "T1" as const, side: "short" as const, distanceAtr: 1.2 + idx * 0.1, rr: 1.1 },
+  ]);
+
+  const ranked = rankQueueCandidates(candidates);
+  assert.equal(ranked.length, 5);
+  assert.deepEqual(
+    ranked.map((r) => r.coin),
+    ["BTC", "ETH", "SOL", "ADA", "LINK"],
+  );
+  // Exact-distance ties share fairly across all 5 sibling engines instead of ketex taking 5/5
+  assert.equal(new Set(ranked.map((r) => r.indicator)).size, 5);
 });
 
 test("pickSwapVictim evicts farthest active limit when much closer setup arrives and respects htfAtCap", () => {

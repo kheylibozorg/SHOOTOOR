@@ -1411,8 +1411,10 @@ export async function upsertWatchLimitOrder(o: {
       delete from limit_orders
       where symbol = ${o.symbol}
         and side = ${o.side}
+        and timeframe = ${o.timeframe}
+        and indicator = ${o.indicator}
         and status = 'watch'
-        and (timeframe <> ${o.timeframe} or indicator <> ${o.indicator} or armed_bar_time <> ${o.armedBarTime})
+        and armed_bar_time <> ${o.armedBarTime}
     `;
     const rows = await sql<{ id: number }>`
       insert into limit_orders (
@@ -1557,7 +1559,7 @@ export async function promoteWatchLimitOrder(
 ): Promise<boolean> {
   const sql = await getSql();
   try {
-    const rows = await sql<{ id: number }>`
+    const rows = await sql<{ id: number; symbol: string; side: string }>`
       update limit_orders
       set status = 'pending',
           entry = ${u.entry},
@@ -1581,11 +1583,14 @@ export async function promoteWatchLimitOrder(
           exchange_order_id = ${u.exchangeOrderId ?? null},
           updated_at = now()
       where id = ${id} and status = 'watch'
-      returning id
+      returning id, symbol, side
     `;
-    return Boolean(rows[0]?.id);
+    const promoted = rows[0];
+    if (!promoted?.id) return false;
+    await sql`delete from limit_orders where symbol = ${promoted.symbol} and side = ${promoted.side} and status = 'watch' and id <> ${promoted.id}`.catch(() => undefined);
+    return true;
   } catch {
-    const rows = await sql<{ id: number }>`
+    const rows = await sql<{ id: number; symbol: string; side: string }>`
       update limit_orders
       set status = 'pending',
           entry = ${u.entry},
@@ -1604,9 +1609,12 @@ export async function promoteWatchLimitOrder(
           exchange_order_id = ${u.exchangeOrderId ?? null},
           updated_at = now()
       where id = ${id} and status = 'watch'
-      returning id
+      returning id, symbol, side
     `;
-    return Boolean(rows[0]?.id);
+    const promoted = rows[0];
+    if (!promoted?.id) return false;
+    await sql`delete from limit_orders where symbol = ${promoted.symbol} and side = ${promoted.side} and status = 'watch' and id <> ${promoted.id}`.catch(() => undefined);
+    return true;
   }
 }
 
